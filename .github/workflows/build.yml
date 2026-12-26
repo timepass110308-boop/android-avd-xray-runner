@@ -1,0 +1,136 @@
+name: Build & Publish Public Android AVD X-Ray Runner
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-bake:
+    name: Build Base + Bake KVM QuickBoot Snapshot + Push GHCR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Reclaim Runner Disk Space (~28 GB)
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/swift || true
+          docker system prune -af || true
+          df -h /
+
+      - name: Build Base Runner Image
+        run: |
+          docker build -t android-avd-xray-base:local .
+          docker images android-avd-xray-base:local
+
+      - name: Bake Warm QuickBoot Snapshot on KVM (with Graceful Fallback)
+        id: bake
+        run: |
+          set -euo pipefail
+          IMAGE_TAG="ghcr.io/${{ github.repository_owner }}/android-avd-xray-runner:latest"
+          if [ ! -e /dev/kvm ]; then
+            echo "No /dev/kvm on runner; tagging base image directly (still fast 540x1200 AVD)."
+            docker tag android-avd-xray-base:local "$IMAGE_TAG"
+            exit 0
+          fi
+          sudo chmod 666 /dev/kvm || true
+          docker rm -f avd-baker >/dev/null 2>&1 || true
+          set +e
+          docker run --name avd-baker --device=/dev/kvm --shm-size=2g \
+            android-avd-xray-base:local bash -lc '
+              set -euo pipefail
+              export LP_NUM_THREADS=2
+              export MESA_VK_WSI_DEBUG=noshm
+              export ANDROID_AVD_HOME=/opt/android-avd
+              BAKED_GPU=""
+              for CAND_GPU in lavapipe swangle; do
+                echo "=== Trying KVM warm QuickBoot bake with -gpu ${CAND_GPU} ==="
+                rm -f /tmp/emu_bake.log
+                emulator -avd jl_avd_api35 \
+                  -no-window -no-audio -no-boot-anim -no-snapshot-load \
+                  -accel on -cores 3 -memory 4096 \
+                  -gpu "$CAND_GPU" -camera-back emulated \
+                  >/tmp/emu_bake.log 2>&1 &
+                EMU_PID=$!
+                BOOT_OK=0
+                for i in $(seq 1 110); do
+                  if ! kill -0 "$EMU_PID" 2>/dev/null; then
+                    echo "Emulator exited early with gpu=$CAND_GPU"
+                    tail -n 30 /tmp/emu_bake.log || true
+                    break
+                  fi
+                  B="$(adb shell getprop sys.boot_completed </dev/null 2>/dev/null | tr -d "\r" || true)"
+                  if [ "$B" = "1" ]; then
+                    BOOT_OK=1
+                    break
+                  fi
+                  sleep 1
+                done
+                if [ "$BOOT_OK" = "1" ]; then
+                  echo "Booted cleanly with gpu=$CAND_GPU! Configuring baseline settings..."
+                  sleep 6
+                  adb shell settings put global window_animation_scale 1.0 </dev/null || true
+                  adb shell settings put global transition_animation_scale 1.0 </dev/null || true
+                  adb shell settings put global animator_duration_scale 1.0 </dev/null || true
+                  adb shell settings put system screen_off_timeout 1800000 </dev/null || true
+                  adb shell svc power stayon true </dev/null || true
+                  adb shell locksettings set-disabled true </dev/null || true
+                  adb shell wm dismiss-keyguard </dev/null || true
+                  sleep 3
+                  echo "Saving QuickBoot snapshot warm_boot..."
+                  adb emu avd snapshot save warm_boot </dev/null || true
+                  sleep 4
+                  adb emu kill </dev/null || true
+                  for w in $(seq 1 25); do
+                    kill -0 "$EMU_PID" 2>/dev/null || break
+                    sleep 1
+                  done
+                  kill -9 "$EMU_PID" 2>/dev/null || true
+                  if [ -d "${ANDROID_AVD_HOME}/jl_avd_api35.avd/snapshots/warm_boot" ]; then
+                    BAKED_GPU="$CAND_GPU"
+                    echo "$BAKED_GPU" > "${ANDROID_AVD_HOME}/WARM_GPU_MODE"
+                    echo "SUCCESS: QuickBoot snapshot warm_boot baked with gpu=$BAKED_GPU!"
+                    ls -lh "${ANDROID_AVD_HOME}/jl_avd_api35.avd/snapshots/warm_boot"
+                    break
+                  else
+                    echo "Snapshot dir not created for $CAND_GPU; trying next candidate..."
+                  fi
+                else
+                  kill -9 "$EMU_PID" 2>/dev/null || true
+                  adb kill-server >/dev/null 2>&1 || true
+                fi
+              done
+              adb kill-server >/dev/null 2>&1 || true
+              rm -rf /tmp/* /root/.android/adb*
+              chown -R vscode:vscode /opt/android-avd /opt/scrcpy
+              [ -n "$BAKED_GPU" ]
+            '
+          BAKE_RC=$?
+          set -e
+          if [ "$BAKE_RC" -eq 0 ]; then
+            echo "Committing baked warm QuickBoot container -> $IMAGE_TAG"
+            docker commit \
+              --change 'LABEL org.opencontainers.image.source="https://github.com/timepass110308-boop/android-avd-xray-runner"' \
+              --change 'LABEL org.opencontainers.image.licenses="MIT"' \
+              --change 'WORKDIR /workspaces' \
+              avd-baker "$IMAGE_TAG"
+          else
+            echo "QuickBoot bake fallback -> pushing clean unbaked base image"
+            docker tag android-avd-xray-base:local "$IMAGE_TAG"
+          fi
+          docker rm -f avd-baker >/dev/null 2>&1 || true
+          docker images "$IMAGE_TAG"
+
+      - name: Login & Push to Public GHCR
+        run: |
+          IMAGE_TAG="ghcr.io/${{ github.repository_owner }}/android-avd-xray-runner:latest"
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "$IMAGE_TAG"
+          echo "Published public GHCR image: $IMAGE_TAG"
