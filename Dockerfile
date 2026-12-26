@@ -63,7 +63,7 @@ RUN echo "no" | avdmanager create avd \
       --package "system-images;android-35;google_apis;x86_64" \
       --force \
     && CFG="${ANDROID_AVD_HOME}/jl_avd_api35.avd/config.ini" \
-    && printf '\nhw.ramSize=4096\nvm.heapSize=512\nhw.cpu.ncore=3\nhw.lcd.width=540\nhw.lcd.height=1200\nhw.lcd.density=210\nhw.gpu.enabled=yes\nhw.gpu.mode=swiftshader_indirect\nhw.camera.back=emulated\nhw.camera.front=emulated\nhw.keyboard=yes\nhw.sensors.orientation=yes\nhw.sensors.proximity=yes\nhw.audioInput=no\nhw.audioOutput=no\ndisk.dataPartition.size=3072M\n' >> "$CFG"
+    && printf '\nhw.ramSize=3072\nvm.heapSize=512\nhw.cpu.ncore=3\nhw.lcd.width=540\nhw.lcd.height=1200\nhw.lcd.density=210\nhw.gpu.enabled=yes\nhw.gpu.mode=swiftshader_indirect\nhw.camera.back=emulated\nhw.camera.front=emulated\nhw.keyboard=yes\nhw.sensors.orientation=yes\nhw.sensors.proximity=yes\nhw.audioInput=no\nhw.audioOutput=no\ndisk.dataPartition.size=2048M\n' >> "$CFG"
 
 # Download official scrcpy-server v3.1 (H.264 video + low-latency binary control socket)
 ARG SCRCPY_VERSION=3.1
